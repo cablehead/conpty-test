@@ -83,6 +83,12 @@ mod windows_impl {
             println!();
         }
 
+        // Test D: Exact xs pattern -- wraps pipe handles in std::fs::File
+        // and reads via File::read() instead of raw ReadFile.
+        println!("=== Approach D: Anonymous pipes + std::fs::File (xs pattern) + STARTF_USESTDHANDLES ===");
+        run_approach_d();
+        println!();
+
         println!("=== All approaches complete ===");
     }
 
@@ -389,6 +395,175 @@ mod windows_impl {
             let _ = CloseHandle(output_client);
 
             run_with_handles_overlapped(hpc, input_server, output_server, use_std_handles);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Approach D: Replicate xs's exact pattern
+    //   - Anonymous pipes (CreatePipe)
+    //   - STARTF_USESTDHANDLES
+    //   - Wrap pipe handles in std::fs::File via OwnedHandle::from_raw_handle
+    //   - Read using File::read() in a spawned std::thread
+    //   - Also uses &hpcon pointer (not hpc.0) for UpdateProcThreadAttribute
+    // -------------------------------------------------------------------------
+    fn run_approach_d() {
+        unsafe {
+            use std::ffi::c_void;
+            use std::io::Read;
+            use std::os::windows::io::{FromRawHandle, RawHandle};
+            use windows::Win32::System::Threading::TerminateProcess;
+
+            // Create anonymous pipes
+            let mut input_read = HANDLE::default();
+            let mut input_write = HANDLE::default();
+            if CreatePipe(&mut input_read, &mut input_write, None, 0).is_err() {
+                println!("CreatePipe (input): FAILED");
+                return;
+            }
+            let mut output_read = HANDLE::default();
+            let mut output_write = HANDLE::default();
+            if CreatePipe(&mut output_read, &mut output_write, None, 0).is_err() {
+                println!("CreatePipe (output): FAILED");
+                return;
+            }
+
+            let size = COORD { X: 80, Y: 24 };
+            let hpcon = match CreatePseudoConsole(size, input_read, output_write, 0) {
+                Ok(h) => h,
+                Err(e) => {
+                    println!("CreatePseudoConsole: FAILED - {:?}", e);
+                    return;
+                }
+            };
+            let _ = CloseHandle(input_read);
+            let _ = CloseHandle(output_write);
+
+            // Set up proc thread attribute list (xs-style: &hpcon pointer)
+            let mut attr_size: usize = 0;
+            let _ = InitializeProcThreadAttributeList(None, 1, None, &mut attr_size);
+            let mut attr_buf = vec![0u8; attr_size];
+            let attr_list = LPPROC_THREAD_ATTRIBUTE_LIST(attr_buf.as_mut_ptr() as *mut _);
+            if let Err(e) =
+                InitializeProcThreadAttributeList(Some(attr_list), 1, None, &mut attr_size)
+            {
+                println!("InitializeProcThreadAttributeList: FAILED - {:?}", e);
+                return;
+            }
+
+            // xs uses: Some(&hpcon as *const HPCON as *const c_void)
+            // standalone previously used: Some(hpc.0 as *const _)
+            if let Err(e) = UpdateProcThreadAttribute(
+                attr_list,
+                0,
+                PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
+                Some(&hpcon as *const HPCON as *const c_void),
+                std::mem::size_of::<HPCON>(),
+                None,
+                None,
+            ) {
+                println!("UpdateProcThreadAttribute: FAILED - {:?}", e);
+                return;
+            }
+
+            let startup_info = STARTUPINFOEXW {
+                StartupInfo: STARTUPINFOW {
+                    cb: std::mem::size_of::<STARTUPINFOEXW>() as u32,
+                    dwFlags: STARTF_USESTDHANDLES,
+                    ..Default::default()
+                },
+                lpAttributeList: attr_list,
+            };
+
+            let mut cmd_wide: Vec<u16> = "cmd.exe\0".encode_utf16().collect();
+            let mut pi = PROCESS_INFORMATION::default();
+
+            if let Err(e) = CreateProcessW(
+                None,
+                Some(PWSTR(cmd_wide.as_mut_ptr())),
+                None,
+                None,
+                false,
+                EXTENDED_STARTUPINFO_PRESENT,
+                None,
+                None,
+                &startup_info.StartupInfo,
+                &mut pi,
+            ) {
+                println!("CreateProcessW: FAILED - {:?}", e);
+                return;
+            }
+
+            DeleteProcThreadAttributeList(attr_list);
+            println!("Process spawned: ok (pid: {})", pi.dwProcessId);
+
+            // Wrap in std::fs::File (exactly as xs does)
+            let reader = std::fs::File::from(std::os::windows::io::OwnedHandle::from_raw_handle(
+                output_read.0 as RawHandle,
+            ));
+            let writer_file =
+                std::fs::File::from(std::os::windows::io::OwnedHandle::from_raw_handle(
+                    input_write.0 as RawHandle,
+                ));
+
+            // Reader thread using File::read (exactly as xs's recv_handle does)
+            let reader_thread = std::thread::spawn(move || {
+                let mut reader = reader;
+                let mut all_output = Vec::new();
+                let mut read_count = 0u32;
+                let mut buf = [0u8; 8192];
+                loop {
+                    match reader.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            read_count += 1;
+                            all_output.extend_from_slice(&buf[..n]);
+                        }
+                        Err(e) => {
+                            println!("  File::read error: {:?}", e);
+                            break;
+                        }
+                    }
+                }
+                (all_output, read_count)
+            });
+
+            // Write "echo hello" after a brief pause (using File::write)
+            std::thread::sleep(Duration::from_millis(500));
+            {
+                use std::io::Write;
+                let mut w = writer_file;
+                match w.write_all(b"echo hello\r\n") {
+                    Ok(()) => println!("Wrote input via File::write: ok"),
+                    Err(e) => println!("File::write: FAILED - {:?}", e),
+                }
+                let _ = w.flush();
+                // Drop writer to avoid keeping pipe open
+            }
+
+            println!("Waiting 5s for output...");
+            std::thread::sleep(Duration::from_secs(5));
+
+            // Kill process + close pseudoconsole to force EOF
+            let _ = TerminateProcess(pi.hProcess, 1);
+            ClosePseudoConsole(hpcon);
+
+            match reader_thread.join() {
+                Ok((all_output, read_count)) => {
+                    println!("Read operations: {}", read_count);
+                    let text = String::from_utf8_lossy(&all_output);
+                    if text.contains("hello") {
+                        println!("PASS: found 'hello' in output");
+                    } else {
+                        println!("FAIL: 'hello' not found in output");
+                    }
+                    print_output(&all_output);
+                }
+                Err(_) => println!("Reader thread panicked"),
+            }
+
+            let _ = WaitForSingleObject(pi.hProcess, 2000);
+            let _ = CloseHandle(pi.hProcess);
+            let _ = CloseHandle(pi.hThread);
         }
     }
 
