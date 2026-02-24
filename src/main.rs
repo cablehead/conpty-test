@@ -1,0 +1,750 @@
+#[cfg(not(windows))]
+fn main() {
+    println!("ConPTY test only runs on Windows");
+}
+
+#[cfg(windows)]
+fn main() {
+    windows_impl::run();
+}
+
+#[cfg(windows)]
+mod windows_impl {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    use windows::core::{HSTRING, PCWSTR, PWSTR};
+    use windows::Win32::Foundation::{
+        CloseHandle, GetLastError, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    };
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, ReadFile, WriteFile, FILE_FLAG_OVERLAPPED, FILE_FLAGS_AND_ATTRIBUTES,
+        FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_NONE, OPEN_EXISTING,
+        PIPE_ACCESS_INBOUND, PIPE_ACCESS_OUTBOUND,
+    };
+    use windows::Win32::System::Console::{
+        ClosePseudoConsole, CreatePseudoConsole, COORD, HPCON, PSEUDOCONSOLE_INHERIT_CURSOR,
+    };
+    use windows::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
+    use windows::Win32::System::Pipes::{
+        CreateNamedPipeW, CreatePipe, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_WAIT,
+    };
+    use windows::Win32::System::SystemInformation::{GetVersionExW, OSVERSIONINFOW};
+    use windows::Win32::System::Threading::{
+        CreateEventW, CreateProcessW, DeleteProcThreadAttributeList,
+        InitializeProcThreadAttributeList, UpdateProcThreadAttribute, WaitForSingleObject,
+        CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT, LPPROC_THREAD_ATTRIBUTE_LIST,
+        PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW,
+    };
+
+    // PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE
+    const PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE: usize = 0x00020016;
+
+    static PIPE_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    pub fn run() {
+        print_windows_version();
+        print_parent_handles();
+        println!();
+
+        // Test each pipe approach both with and without STARTF_USESTDHANDLES.
+        // The flag prevents the kernel from duplicating the parent's redirected
+        // stdout/stderr to the child, which can bypass ConPTY pipes entirely.
+        for use_std_handles in [false, true] {
+            let flag_label = if use_std_handles {
+                " + STARTF_USESTDHANDLES"
+            } else {
+                ""
+            };
+
+            println!("=== Approach A: Anonymous pipes{} ===", flag_label);
+            run_approach_a(false, use_std_handles);
+            println!();
+
+            println!(
+                "=== Approach A2: Anonymous pipes + INHERIT_CURSOR{} ===",
+                flag_label
+            );
+            run_approach_a(true, use_std_handles);
+            println!();
+
+            println!(
+                "=== Approach B: Named pipes (overlapped ConPTY side){} ===",
+                flag_label
+            );
+            run_approach_b(use_std_handles);
+            println!();
+
+            println!(
+                "=== Approach C: Named pipes (overlapped both){} ===",
+                flag_label
+            );
+            run_approach_c(use_std_handles);
+            println!();
+        }
+
+        println!("=== All approaches complete ===");
+    }
+
+    fn print_windows_version() {
+        unsafe {
+            let mut info: OSVERSIONINFOW = std::mem::zeroed();
+            info.dwOSVersionInfoSize = std::mem::size_of::<OSVERSIONINFOW>() as u32;
+            #[allow(deprecated)]
+            let result = GetVersionExW(&mut info);
+            if result.is_ok() {
+                println!(
+                    "Windows version: {}.{}.{}",
+                    info.dwMajorVersion, info.dwMinorVersion, info.dwBuildNumber
+                );
+            } else {
+                println!("Windows version: could not determine");
+            }
+        }
+    }
+
+    fn print_parent_handles() {
+        // Show whether our own stdout/stderr are redirected (as they would be in CI).
+        unsafe {
+            use windows::Win32::System::Console::{
+                GetConsoleMode, GetStdHandle, CONSOLE_MODE, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE,
+            };
+            for (name, id) in [("stdout", STD_OUTPUT_HANDLE), ("stderr", STD_ERROR_HANDLE)] {
+                match GetStdHandle(id) {
+                    Ok(h) if h.is_invalid() || h.0.is_null() => {
+                        println!("Parent {}: INVALID/NULL", name);
+                    }
+                    Ok(h) => {
+                        let mut mode = CONSOLE_MODE::default();
+                        if GetConsoleMode(h, &mut mode).is_ok() {
+                            println!("Parent {}: console handle (mode=0x{:x})", name, mode.0);
+                        } else {
+                            println!("Parent {}: redirected (not a console)", name);
+                        }
+                    }
+                    Err(e) => println!("Parent {}: error {:?}", name, e),
+                }
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Approach A: Anonymous pipes
+    // -------------------------------------------------------------------------
+    fn run_approach_a(inherit_cursor: bool, use_std_handles: bool) {
+        unsafe {
+            // Create pipes for ConPTY input (we write, ConPTY reads)
+            let mut pty_input_read = HANDLE::default();
+            let mut pty_input_write = HANDLE::default();
+            if CreatePipe(&mut pty_input_read, &mut pty_input_write, None, 0).is_err() {
+                println!("CreatePipe (input): FAILED - {:?}", GetLastError());
+                return;
+            }
+            println!("CreatePipe (input): ok");
+
+            // Create pipes for ConPTY output (ConPTY writes, we read)
+            let mut pty_output_read = HANDLE::default();
+            let mut pty_output_write = HANDLE::default();
+            if CreatePipe(&mut pty_output_read, &mut pty_output_write, None, 0).is_err() {
+                println!("CreatePipe (output): FAILED - {:?}", GetLastError());
+                return;
+            }
+            println!("CreatePipe (output): ok");
+
+            let size = COORD { X: 120, Y: 30 };
+            let flags = if inherit_cursor {
+                PSEUDOCONSOLE_INHERIT_CURSOR
+            } else {
+                0
+            };
+
+            let hpc = match CreatePseudoConsole(size, pty_input_read, pty_output_write, flags) {
+                Ok(h) => h,
+                Err(e) => {
+                    println!("CreatePseudoConsole: FAILED - {:?}", e);
+                    return;
+                }
+            };
+            println!("CreatePseudoConsole: ok (flags=0x{:x})", flags);
+
+            let _ = CloseHandle(pty_input_read);
+            let _ = CloseHandle(pty_output_write);
+
+            run_with_handles(hpc, pty_input_write, pty_output_read, use_std_handles);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Approach B: Named pipes with FILE_FLAG_OVERLAPPED on ConPTY side only
+    // -------------------------------------------------------------------------
+    fn run_approach_b(use_std_handles: bool) {
+        unsafe {
+            let n = PIPE_COUNTER.fetch_add(1, Ordering::SeqCst);
+            let pid = std::process::id();
+
+            // --- Input pipe: we are the server (outbound), ConPTY is the client ---
+            let input_name = format!(r"\\.\pipe\conpty_test_in_{}_{}", pid, n);
+            let input_name_w = HSTRING::from(&input_name);
+            let input_server = CreateNamedPipeW(
+                PCWSTR(input_name_w.as_ptr()),
+                PIPE_ACCESS_OUTBOUND, // we write
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                1,
+                4096,
+                4096,
+                0,
+                None,
+            );
+            if input_server == INVALID_HANDLE_VALUE {
+                println!(
+                    "CreateNamedPipeW (input server): FAILED - {:?}",
+                    GetLastError()
+                );
+                return;
+            }
+            // Client side with FILE_FLAG_OVERLAPPED for ConPTY
+            let input_client = match CreateFileW(
+                PCWSTR(input_name_w.as_ptr()),
+                FILE_GENERIC_READ.0,
+                FILE_SHARE_NONE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAG_OVERLAPPED,
+                None,
+            ) {
+                Ok(h) => h,
+                Err(e) => {
+                    println!("CreateFileW (input client): FAILED - {:?}", e);
+                    let _ = CloseHandle(input_server);
+                    return;
+                }
+            };
+            println!("Named pipe (input): ok - {}", input_name);
+
+            // --- Output pipe: we are the server (inbound), ConPTY is the client ---
+            let output_name = format!(r"\\.\pipe\conpty_test_out_{}_{}", pid, n);
+            let output_name_w = HSTRING::from(&output_name);
+            let output_server = CreateNamedPipeW(
+                PCWSTR(output_name_w.as_ptr()),
+                PIPE_ACCESS_INBOUND, // we read
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                1,
+                4096,
+                4096,
+                0,
+                None,
+            );
+            if output_server == INVALID_HANDLE_VALUE {
+                println!(
+                    "CreateNamedPipeW (output server): FAILED - {:?}",
+                    GetLastError()
+                );
+                let _ = CloseHandle(input_server);
+                let _ = CloseHandle(input_client);
+                return;
+            }
+            // Client side with FILE_FLAG_OVERLAPPED for ConPTY
+            let output_client = match CreateFileW(
+                PCWSTR(output_name_w.as_ptr()),
+                FILE_GENERIC_WRITE.0,
+                FILE_SHARE_NONE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAG_OVERLAPPED,
+                None,
+            ) {
+                Ok(h) => h,
+                Err(e) => {
+                    println!("CreateFileW (output client): FAILED - {:?}", e);
+                    let _ = CloseHandle(input_server);
+                    let _ = CloseHandle(input_client);
+                    let _ = CloseHandle(output_server);
+                    return;
+                }
+            };
+            println!("Named pipe (output): ok - {}", output_name);
+
+            let size = COORD { X: 120, Y: 30 };
+            // ConPTY gets the client (overlapped) ends
+            let hpc = match CreatePseudoConsole(size, input_client, output_client, 0) {
+                Ok(h) => h,
+                Err(e) => {
+                    println!("CreatePseudoConsole: FAILED - {:?}", e);
+                    return;
+                }
+            };
+            println!("CreatePseudoConsole: ok");
+
+            let _ = CloseHandle(input_client);
+            let _ = CloseHandle(output_client);
+
+            run_with_handles(hpc, input_server, output_server, use_std_handles);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Approach C: Named pipes with FILE_FLAG_OVERLAPPED on BOTH ends
+    // -------------------------------------------------------------------------
+    fn run_approach_c(use_std_handles: bool) {
+        unsafe {
+            let n = PIPE_COUNTER.fetch_add(1, Ordering::SeqCst);
+            let pid = std::process::id();
+
+            // --- Input pipe ---
+            let input_name = format!(r"\\.\pipe\conpty_test_cin_{}_{}", pid, n);
+            let input_name_w = HSTRING::from(&input_name);
+            let input_server = CreateNamedPipeW(
+                PCWSTR(input_name_w.as_ptr()),
+                PIPE_ACCESS_OUTBOUND
+                    | FILE_FLAGS_AND_ATTRIBUTES(FILE_FLAG_OVERLAPPED.0),
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                1,
+                4096,
+                4096,
+                0,
+                None,
+            );
+            if input_server == INVALID_HANDLE_VALUE {
+                println!(
+                    "CreateNamedPipeW (input server overlapped): FAILED - {:?}",
+                    GetLastError()
+                );
+                return;
+            }
+            let input_client = match CreateFileW(
+                PCWSTR(input_name_w.as_ptr()),
+                FILE_GENERIC_READ.0,
+                FILE_SHARE_NONE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAG_OVERLAPPED,
+                None,
+            ) {
+                Ok(h) => h,
+                Err(e) => {
+                    println!("CreateFileW (input client overlapped): FAILED - {:?}", e);
+                    let _ = CloseHandle(input_server);
+                    return;
+                }
+            };
+            println!("Named pipe (input, both overlapped): ok - {}", input_name);
+
+            // --- Output pipe ---
+            let output_name = format!(r"\\.\pipe\conpty_test_cout_{}_{}", pid, n);
+            let output_name_w = HSTRING::from(&output_name);
+            let output_server = CreateNamedPipeW(
+                PCWSTR(output_name_w.as_ptr()),
+                PIPE_ACCESS_INBOUND
+                    | FILE_FLAGS_AND_ATTRIBUTES(FILE_FLAG_OVERLAPPED.0),
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                1,
+                4096,
+                4096,
+                0,
+                None,
+            );
+            if output_server == INVALID_HANDLE_VALUE {
+                println!(
+                    "CreateNamedPipeW (output server overlapped): FAILED - {:?}",
+                    GetLastError()
+                );
+                let _ = CloseHandle(input_server);
+                let _ = CloseHandle(input_client);
+                return;
+            }
+            let output_client = match CreateFileW(
+                PCWSTR(output_name_w.as_ptr()),
+                FILE_GENERIC_WRITE.0,
+                FILE_SHARE_NONE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAG_OVERLAPPED,
+                None,
+            ) {
+                Ok(h) => h,
+                Err(e) => {
+                    println!("CreateFileW (output client overlapped): FAILED - {:?}", e);
+                    let _ = CloseHandle(input_server);
+                    let _ = CloseHandle(input_client);
+                    let _ = CloseHandle(output_server);
+                    return;
+                }
+            };
+            println!(
+                "Named pipe (output, both overlapped): ok - {}",
+                output_name
+            );
+
+            let size = COORD { X: 120, Y: 30 };
+            let hpc = match CreatePseudoConsole(size, input_client, output_client, 0) {
+                Ok(h) => h,
+                Err(e) => {
+                    println!("CreatePseudoConsole: FAILED - {:?}", e);
+                    return;
+                }
+            };
+            println!("CreatePseudoConsole: ok");
+
+            let _ = CloseHandle(input_client);
+            let _ = CloseHandle(output_client);
+
+            run_with_handles_overlapped(hpc, input_server, output_server, use_std_handles);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Common: spawn process attached to pseudo console
+    // -------------------------------------------------------------------------
+    unsafe fn spawn_in_pty(
+        hpc: HPCON,
+        use_std_handles: bool,
+    ) -> Option<PROCESS_INFORMATION> {
+        let mut attr_size: usize = 0;
+        let _ = InitializeProcThreadAttributeList(None, 1, None, &mut attr_size);
+        let attr_buf = vec![0u8; attr_size];
+        let attr_list = LPPROC_THREAD_ATTRIBUTE_LIST(attr_buf.as_ptr() as *mut _);
+        if let Err(e) = InitializeProcThreadAttributeList(Some(attr_list), 1, None, &mut attr_size)
+        {
+            println!("InitializeProcThreadAttributeList: FAILED - {:?}", e);
+            return None;
+        }
+
+        if let Err(e) = UpdateProcThreadAttribute(
+            attr_list,
+            0,
+            PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
+            Some(hpc.0 as *const _),
+            std::mem::size_of::<HPCON>(),
+            None,
+            None,
+        ) {
+            println!("UpdateProcThreadAttribute: FAILED - {:?}", e);
+            DeleteProcThreadAttributeList(attr_list);
+            return None;
+        }
+
+        // STARTF_USESTDHANDLES with null handles prevents the kernel from
+        // duplicating the parent's redirected stdout/stderr to the child,
+        // which would bypass the pseudoconsole pipes entirely.
+        let startup_info = STARTUPINFOEXW {
+            StartupInfo: STARTUPINFOW {
+                cb: std::mem::size_of::<STARTUPINFOEXW>() as u32,
+                dwFlags: if use_std_handles {
+                    STARTF_USESTDHANDLES
+                } else {
+                    Default::default()
+                },
+                ..Default::default()
+            },
+            lpAttributeList: attr_list,
+        };
+
+        let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
+        let mut cmd: Vec<u16> = "cmd.exe\0".encode_utf16().collect();
+
+        println!(
+            "  dwFlags: 0x{:x} (STARTF_USESTDHANDLES={})",
+            startup_info.StartupInfo.dwFlags.0, use_std_handles
+        );
+
+        let result = CreateProcessW(
+            None,
+            Some(PWSTR(cmd.as_mut_ptr())),
+            None,
+            None,
+            false,
+            EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
+            None,
+            None,
+            &startup_info.StartupInfo,
+            &mut pi,
+        );
+
+        std::mem::forget(attr_buf);
+
+        if let Err(e) = result {
+            println!("CreateProcessW: FAILED - {:?}", e);
+            DeleteProcThreadAttributeList(attr_list);
+            return None;
+        }
+        println!("Process spawned: ok (pid: {})", pi.dwProcessId);
+        Some(pi)
+    }
+
+    fn print_output(all_output: &[u8]) {
+        let total_bytes = all_output.len();
+        println!("Total bytes read: {}", total_bytes);
+        if total_bytes > 0 {
+            let text = String::from_utf8_lossy(all_output);
+            println!("Output (lossy UTF-8):");
+            for line in text.lines() {
+                println!("  | {}", line);
+            }
+            println!("Output (hex, first 256 bytes):");
+            let show = std::cmp::min(total_bytes, 256);
+            print!("  ");
+            for (i, b) in all_output[..show].iter().enumerate() {
+                print!("{:02x} ", b);
+                if (i + 1) % 32 == 0 {
+                    println!();
+                    print!("  ");
+                }
+            }
+            println!();
+        } else {
+            println!("No output received.");
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Common: spawn process and read output (synchronous handles)
+    // -------------------------------------------------------------------------
+    unsafe fn run_with_handles(
+        hpc: HPCON,
+        input_write: HANDLE,
+        output_read: HANDLE,
+        use_std_handles: bool,
+    ) {
+        let pi = match spawn_in_pty(hpc, use_std_handles) {
+            Some(pi) => pi,
+            None => return,
+        };
+
+        // Wait a bit for the shell to start
+        std::thread::sleep(Duration::from_millis(500));
+
+        // Write command
+        let input = b"echo hello\r\n";
+        let mut written: u32 = 0;
+        let write_result = WriteFile(input_write, Some(input), Some(&mut written), None);
+        if let Err(e) = write_result {
+            println!("WriteFile: FAILED - {:?}", e);
+        } else {
+            println!("Wrote input: ok ({} bytes)", written);
+        }
+
+        // Read output with timeout using a thread
+        let read_handle = output_read;
+        let start = Instant::now();
+        let timeout = Duration::from_secs(5);
+        let mut all_output = Vec::new();
+        let mut read_count = 0u32;
+
+        println!("Reading output (5s timeout)...");
+
+        loop {
+            if start.elapsed() > timeout {
+                println!("Read timed out after {:?}", start.elapsed());
+                break;
+            }
+
+            // Spawn a thread for the blocking read
+            let handle_val = read_handle.0 as usize;
+            let join = std::thread::spawn(move || {
+                unsafe {
+                    let h = HANDLE(handle_val as *mut _);
+                    let mut buf = [0u8; 4096];
+                    let mut bytes_read: u32 = 0;
+                    let result = ReadFile(h, Some(&mut buf), Some(&mut bytes_read), None);
+                    match result {
+                        Ok(()) => Ok((bytes_read, buf)),
+                        Err(e) => Err(e),
+                    }
+                }
+            });
+
+            // Wait for the thread with remaining timeout
+            let remaining = timeout.saturating_sub(start.elapsed());
+            match join.join() {
+                Ok(Ok((bytes_read, buf))) => {
+                    if bytes_read > 0 {
+                        read_count += 1;
+                        all_output.extend_from_slice(&buf[..bytes_read as usize]);
+                        println!("  Read #{}: {} bytes", read_count, bytes_read);
+                        // Keep reading until we see "hello" or timeout
+                        let text = String::from_utf8_lossy(&all_output);
+                        if text.contains("hello") {
+                            println!("  Found 'hello' in output!");
+                            break;
+                        }
+                        if remaining < Duration::from_millis(100) {
+                            break;
+                        }
+                    } else {
+                        println!("  ReadFile returned 0 bytes");
+                        break;
+                    }
+                }
+                Ok(Err(e)) => {
+                    println!("  ReadFile error: {:?}", e);
+                    break;
+                }
+                Err(_) => {
+                    println!("  Read thread panicked");
+                    break;
+                }
+            }
+        }
+
+        print_output(&all_output);
+
+        // Cleanup
+        let _ = CloseHandle(input_write);
+        let _ = CloseHandle(output_read);
+        ClosePseudoConsole(hpc);
+        let _ = WaitForSingleObject(pi.hProcess, 2000);
+        let _ = CloseHandle(pi.hProcess);
+        let _ = CloseHandle(pi.hThread);
+    }
+
+    // -------------------------------------------------------------------------
+    // Common: spawn process and read output (overlapped handles -- approach C)
+    // -------------------------------------------------------------------------
+    unsafe fn run_with_handles_overlapped(
+        hpc: HPCON,
+        input_write: HANDLE,
+        output_read: HANDLE,
+        use_std_handles: bool,
+    ) {
+        let pi = match spawn_in_pty(hpc, use_std_handles) {
+            Some(pi) => pi,
+            None => return,
+        };
+
+        std::thread::sleep(Duration::from_millis(500));
+
+        // Write using overlapped
+        let input = b"echo hello\r\n";
+        let mut written: u32 = 0;
+
+        let write_event = CreateEventW(None, true, false, None).unwrap();
+        let mut write_ovl: OVERLAPPED = std::mem::zeroed();
+        write_ovl.hEvent = write_event;
+
+        let write_result = WriteFile(
+            input_write,
+            Some(input),
+            Some(&mut written),
+            Some(&mut write_ovl),
+        );
+        match write_result {
+            Ok(()) => {
+                println!(
+                    "Wrote input: ok ({} bytes, completed synchronously)",
+                    written
+                );
+            }
+            Err(e) => {
+                let err = GetLastError();
+                if err.0 == 997 {
+                    // ERROR_IO_PENDING
+                    let _ = WaitForSingleObject(write_event, 5000);
+                    println!("Wrote input: ok (completed asynchronously)");
+                } else {
+                    println!("WriteFile: FAILED - {:?} (last_error: {:?})", e, err);
+                }
+            }
+        }
+        let _ = CloseHandle(write_event);
+
+        // Read using a background thread with OVERLAPPED
+        let read_handle_val = output_read.0 as usize;
+
+        println!("Reading output (5s timeout, overlapped)...");
+
+        let reader = std::thread::spawn(move || {
+            unsafe {
+                let h = HANDLE(read_handle_val as *mut _);
+                let mut all_output = Vec::new();
+                let mut read_count = 0u32;
+                let inner_start = Instant::now();
+
+                loop {
+                    if inner_start.elapsed() > Duration::from_secs(5) {
+                        break;
+                    }
+
+                    let read_event = CreateEventW(None, true, false, None).unwrap();
+                    let mut ovl: OVERLAPPED = std::mem::zeroed();
+                    ovl.hEvent = read_event;
+
+                    let mut buf = [0u8; 4096];
+                    let mut bytes_read: u32 = 0;
+
+                    let result =
+                        ReadFile(h, Some(&mut buf), Some(&mut bytes_read), Some(&mut ovl));
+
+                    match result {
+                        Ok(()) if bytes_read > 0 => {
+                            read_count += 1;
+                            all_output.extend_from_slice(&buf[..bytes_read as usize]);
+                        }
+                        Ok(()) => {
+                            // 0 bytes, might be pending
+                            let _ = CloseHandle(read_event);
+                            break;
+                        }
+                        Err(_) => {
+                            let err = GetLastError();
+                            if err.0 == 997 {
+                                // ERROR_IO_PENDING -- wait
+                                let remaining_ms = 5000u64
+                                    .saturating_sub(inner_start.elapsed().as_millis() as u64);
+                                let wait =
+                                    WaitForSingleObject(read_event, remaining_ms as u32);
+                                if wait == WAIT_OBJECT_0 {
+                                    let mut transferred: u32 = 0;
+                                    if GetOverlappedResult(h, &ovl, &mut transferred, false)
+                                        .is_ok()
+                                        && transferred > 0
+                                    {
+                                        read_count += 1;
+                                        all_output.extend_from_slice(
+                                            &buf[..transferred as usize],
+                                        );
+                                    }
+                                } else if wait == WAIT_TIMEOUT {
+                                    let _ = CloseHandle(read_event);
+                                    break;
+                                } else {
+                                    let _ = CloseHandle(read_event);
+                                    break;
+                                }
+                            } else {
+                                let _ = CloseHandle(read_event);
+                                break;
+                            }
+                        }
+                    }
+
+                    let _ = CloseHandle(read_event);
+
+                    let text = String::from_utf8_lossy(&all_output);
+                    if text.contains("hello") {
+                        break;
+                    }
+                }
+
+                (all_output, read_count)
+            }
+        });
+
+        match reader.join() {
+            Ok((all_output, read_count)) => {
+                println!("Read operations: {}", read_count);
+                print_output(&all_output);
+            }
+            Err(_) => {
+                println!("Reader thread panicked");
+            }
+        }
+
+        // Cleanup
+        let _ = CloseHandle(input_write);
+        let _ = CloseHandle(output_read);
+        ClosePseudoConsole(hpc);
+        let _ = WaitForSingleObject(pi.hProcess, 2000);
+        let _ = CloseHandle(pi.hProcess);
+        let _ = CloseHandle(pi.hThread);
+    }
+}
