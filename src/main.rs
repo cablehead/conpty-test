@@ -11,11 +11,11 @@ fn main() {
 #[cfg(windows)]
 mod windows_impl {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use windows::core::{HSTRING, PCWSTR, PWSTR};
     use windows::Win32::Foundation::{
-        CloseHandle, GetLastError, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+        CloseHandle, GetLastError, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
     };
     use windows::Win32::Storage::FileSystem::{
         CreateFileW, ReadFile, WriteFile, FILE_FLAG_OVERLAPPED, FILE_FLAGS_AND_ATTRIBUTES,
@@ -498,6 +498,10 @@ mod windows_impl {
 
     // -------------------------------------------------------------------------
     // Common: spawn process and read output (synchronous handles)
+    //
+    // Strategy: spawn a reader thread that loops on blocking ReadFile, then
+    // after the timeout kill the process and close the pseudoconsole to force
+    // EOF on the pipe, then join the reader thread.
     // -------------------------------------------------------------------------
     unsafe fn run_with_handles(
         hpc: HPCON,
@@ -505,93 +509,68 @@ mod windows_impl {
         output_read: HANDLE,
         use_std_handles: bool,
     ) {
+        use windows::Win32::System::Threading::TerminateProcess;
+
         let pi = match spawn_in_pty(hpc, use_std_handles) {
             Some(pi) => pi,
             None => return,
         };
 
-        // Wait a bit for the shell to start
-        std::thread::sleep(Duration::from_millis(500));
-
-        // Write command
-        let input = b"echo hello\r\n";
-        let mut written: u32 = 0;
-        let write_result = WriteFile(input_write, Some(input), Some(&mut written), None);
-        if let Err(e) = write_result {
-            println!("WriteFile: FAILED - {:?}", e);
-        } else {
-            println!("Wrote input: ok ({} bytes)", written);
-        }
-
-        // Read output with timeout using a thread
-        let read_handle = output_read;
-        let start = Instant::now();
-        let timeout = Duration::from_secs(5);
-        let mut all_output = Vec::new();
-        let mut read_count = 0u32;
-
-        println!("Reading output (5s timeout)...");
-
-        loop {
-            if start.elapsed() > timeout {
-                println!("Read timed out after {:?}", start.elapsed());
-                break;
-            }
-
-            // Spawn a thread for the blocking read
-            let handle_val = read_handle.0 as usize;
-            let join = std::thread::spawn(move || {
-                unsafe {
-                    let h = HANDLE(handle_val as *mut _);
+        // Spawn reader thread that loops until pipe breaks
+        let read_handle_val = output_read.0 as usize;
+        let reader = std::thread::spawn(move || {
+            unsafe {
+                let h = HANDLE(read_handle_val as *mut _);
+                let mut all_output = Vec::new();
+                let mut read_count = 0u32;
+                loop {
                     let mut buf = [0u8; 4096];
                     let mut bytes_read: u32 = 0;
-                    let result = ReadFile(h, Some(&mut buf), Some(&mut bytes_read), None);
-                    match result {
-                        Ok(()) => Ok((bytes_read, buf)),
-                        Err(e) => Err(e),
+                    match ReadFile(h, Some(&mut buf), Some(&mut bytes_read), None) {
+                        Ok(()) if bytes_read > 0 => {
+                            read_count += 1;
+                            all_output.extend_from_slice(&buf[..bytes_read as usize]);
+                        }
+                        _ => break,
                     }
                 }
-            });
-
-            // Wait for the thread with remaining timeout
-            let remaining = timeout.saturating_sub(start.elapsed());
-            match join.join() {
-                Ok(Ok((bytes_read, buf))) => {
-                    if bytes_read > 0 {
-                        read_count += 1;
-                        all_output.extend_from_slice(&buf[..bytes_read as usize]);
-                        println!("  Read #{}: {} bytes", read_count, bytes_read);
-                        // Keep reading until we see "hello" or timeout
-                        let text = String::from_utf8_lossy(&all_output);
-                        if text.contains("hello") {
-                            println!("  Found 'hello' in output!");
-                            break;
-                        }
-                        if remaining < Duration::from_millis(100) {
-                            break;
-                        }
-                    } else {
-                        println!("  ReadFile returned 0 bytes");
-                        break;
-                    }
-                }
-                Ok(Err(e)) => {
-                    println!("  ReadFile error: {:?}", e);
-                    break;
-                }
-                Err(_) => {
-                    println!("  Read thread panicked");
-                    break;
-                }
+                (all_output, read_count)
             }
+        });
+
+        // Wait for shell to start, then write command
+        std::thread::sleep(Duration::from_millis(500));
+        let input = b"echo hello\r\n";
+        let mut written: u32 = 0;
+        match WriteFile(input_write, Some(input), Some(&mut written), None) {
+            Ok(()) => println!("Wrote input: ok ({} bytes)", written),
+            Err(e) => println!("WriteFile: FAILED - {:?}", e),
         }
 
-        print_output(&all_output);
+        // Wait for output with timeout
+        println!("Waiting 5s for output...");
+        std::thread::sleep(Duration::from_secs(5));
 
-        // Cleanup
+        // Force cleanup: kill process + close pseudoconsole -> pipe gets EOF
+        let _ = TerminateProcess(pi.hProcess, 1);
         let _ = CloseHandle(input_write);
-        let _ = CloseHandle(output_read);
         ClosePseudoConsole(hpc);
+
+        match reader.join() {
+            Ok((all_output, read_count)) => {
+                println!("Read operations: {}", read_count);
+                let text = String::from_utf8_lossy(&all_output);
+                if text.contains("hello") {
+                    println!("PASS: found 'hello' in output");
+                } else {
+                    println!("FAIL: 'hello' not found in output");
+                }
+                print_output(&all_output);
+            }
+            Err(_) => println!("Reader thread panicked"),
+        }
+
+        let _ = CloseHandle(output_read);
         let _ = WaitForSingleObject(pi.hProcess, 2000);
         let _ = CloseHandle(pi.hProcess);
         let _ = CloseHandle(pi.hThread);
@@ -599,6 +578,9 @@ mod windows_impl {
 
     // -------------------------------------------------------------------------
     // Common: spawn process and read output (overlapped handles -- approach C)
+    //
+    // Same strategy as synchronous: reader thread loops, main thread kills
+    // after timeout.
     // -------------------------------------------------------------------------
     unsafe fn run_with_handles_overlapped(
         hpc: HPCON,
@@ -606,64 +588,22 @@ mod windows_impl {
         output_read: HANDLE,
         use_std_handles: bool,
     ) {
+        use windows::Win32::System::Threading::TerminateProcess;
+
         let pi = match spawn_in_pty(hpc, use_std_handles) {
             Some(pi) => pi,
             None => return,
         };
 
-        std::thread::sleep(Duration::from_millis(500));
-
-        // Write using overlapped
-        let input = b"echo hello\r\n";
-        let mut written: u32 = 0;
-
-        let write_event = CreateEventW(None, true, false, None).unwrap();
-        let mut write_ovl: OVERLAPPED = std::mem::zeroed();
-        write_ovl.hEvent = write_event;
-
-        let write_result = WriteFile(
-            input_write,
-            Some(input),
-            Some(&mut written),
-            Some(&mut write_ovl),
-        );
-        match write_result {
-            Ok(()) => {
-                println!(
-                    "Wrote input: ok ({} bytes, completed synchronously)",
-                    written
-                );
-            }
-            Err(e) => {
-                let err = GetLastError();
-                if err.0 == 997 {
-                    // ERROR_IO_PENDING
-                    let _ = WaitForSingleObject(write_event, 5000);
-                    println!("Wrote input: ok (completed asynchronously)");
-                } else {
-                    println!("WriteFile: FAILED - {:?} (last_error: {:?})", e, err);
-                }
-            }
-        }
-        let _ = CloseHandle(write_event);
-
-        // Read using a background thread with OVERLAPPED
+        // Spawn reader thread with overlapped I/O
         let read_handle_val = output_read.0 as usize;
-
-        println!("Reading output (5s timeout, overlapped)...");
-
         let reader = std::thread::spawn(move || {
             unsafe {
                 let h = HANDLE(read_handle_val as *mut _);
                 let mut all_output = Vec::new();
                 let mut read_count = 0u32;
-                let inner_start = Instant::now();
 
                 loop {
-                    if inner_start.elapsed() > Duration::from_secs(5) {
-                        break;
-                    }
-
                     let read_event = CreateEventW(None, true, false, None).unwrap();
                     let mut ovl: OVERLAPPED = std::mem::zeroed();
                     ovl.hEvent = read_event;
@@ -680,18 +620,31 @@ mod windows_impl {
                             all_output.extend_from_slice(&buf[..bytes_read as usize]);
                         }
                         Ok(()) => {
-                            // 0 bytes, might be pending
-                            let _ = CloseHandle(read_event);
-                            break;
+                            // Might be pending (0 bytes completed immediately)
+                            let wait = WaitForSingleObject(read_event, 10000);
+                            if wait == WAIT_OBJECT_0 {
+                                let mut transferred: u32 = 0;
+                                if GetOverlappedResult(h, &ovl, &mut transferred, false)
+                                    .is_ok()
+                                    && transferred > 0
+                                {
+                                    read_count += 1;
+                                    all_output
+                                        .extend_from_slice(&buf[..transferred as usize]);
+                                } else {
+                                    let _ = CloseHandle(read_event);
+                                    break;
+                                }
+                            } else {
+                                let _ = CloseHandle(read_event);
+                                break;
+                            }
                         }
                         Err(_) => {
                             let err = GetLastError();
                             if err.0 == 997 {
-                                // ERROR_IO_PENDING -- wait
-                                let remaining_ms = 5000u64
-                                    .saturating_sub(inner_start.elapsed().as_millis() as u64);
-                                let wait =
-                                    WaitForSingleObject(read_event, remaining_ms as u32);
+                                // ERROR_IO_PENDING -- wait up to 10s (will be killed sooner)
+                                let wait = WaitForSingleObject(read_event, 10000);
                                 if wait == WAIT_OBJECT_0 {
                                     let mut transferred: u32 = 0;
                                     if GetOverlappedResult(h, &ovl, &mut transferred, false)
@@ -702,10 +655,10 @@ mod windows_impl {
                                         all_output.extend_from_slice(
                                             &buf[..transferred as usize],
                                         );
+                                    } else {
+                                        let _ = CloseHandle(read_event);
+                                        break;
                                     }
-                                } else if wait == WAIT_TIMEOUT {
-                                    let _ = CloseHandle(read_event);
-                                    break;
                                 } else {
                                     let _ = CloseHandle(read_event);
                                     break;
@@ -718,31 +671,62 @@ mod windows_impl {
                     }
 
                     let _ = CloseHandle(read_event);
-
-                    let text = String::from_utf8_lossy(&all_output);
-                    if text.contains("hello") {
-                        break;
-                    }
                 }
 
                 (all_output, read_count)
             }
         });
 
+        // Wait for shell to start, then write command
+        std::thread::sleep(Duration::from_millis(500));
+        let input = b"echo hello\r\n";
+        let mut written: u32 = 0;
+        let write_event = CreateEventW(None, true, false, None).unwrap();
+        let mut write_ovl: OVERLAPPED = std::mem::zeroed();
+        write_ovl.hEvent = write_event;
+        match WriteFile(
+            input_write,
+            Some(input),
+            Some(&mut written),
+            Some(&mut write_ovl),
+        ) {
+            Ok(()) => println!("Wrote input: ok ({} bytes)", written),
+            Err(_) => {
+                let err = GetLastError();
+                if err.0 == 997 {
+                    let _ = WaitForSingleObject(write_event, 5000);
+                    println!("Wrote input: ok (async)");
+                } else {
+                    println!("WriteFile: FAILED - {:?}", err);
+                }
+            }
+        }
+        let _ = CloseHandle(write_event);
+
+        // Wait for output with timeout
+        println!("Waiting 5s for output...");
+        std::thread::sleep(Duration::from_secs(5));
+
+        // Force cleanup
+        let _ = TerminateProcess(pi.hProcess, 1);
+        let _ = CloseHandle(input_write);
+        ClosePseudoConsole(hpc);
+
         match reader.join() {
             Ok((all_output, read_count)) => {
                 println!("Read operations: {}", read_count);
+                let text = String::from_utf8_lossy(&all_output);
+                if text.contains("hello") {
+                    println!("PASS: found 'hello' in output");
+                } else {
+                    println!("FAIL: 'hello' not found in output");
+                }
                 print_output(&all_output);
             }
-            Err(_) => {
-                println!("Reader thread panicked");
-            }
+            Err(_) => println!("Reader thread panicked"),
         }
 
-        // Cleanup
-        let _ = CloseHandle(input_write);
         let _ = CloseHandle(output_read);
-        ClosePseudoConsole(hpc);
         let _ = WaitForSingleObject(pi.hProcess, 2000);
         let _ = CloseHandle(pi.hProcess);
         let _ = CloseHandle(pi.hThread);
