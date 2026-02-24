@@ -450,13 +450,14 @@ mod windows_impl {
                 return;
             }
 
-            // xs uses: Some(&hpcon as *const HPCON as *const c_void)
-            // standalone previously used: Some(hpc.0 as *const _)
+            // CORRECT: pass hpcon.0 (the inner pointer value) directly.
+            // WRONG was: Some(&hpcon as *const HPCON as *const c_void)
+            // which passes a pointer-to-pointer (double indirection).
             if let Err(e) = UpdateProcThreadAttribute(
                 attr_list,
                 0,
                 PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
-                Some(&hpcon as *const HPCON as *const c_void),
+                Some(hpcon.0 as *const c_void),
                 std::mem::size_of::<HPCON>(),
                 None,
                 None,
